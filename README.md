@@ -97,8 +97,3 @@ Run the test suite:
 python3 -m unittest discover -s tests -v
 ```
 
----
-
-## Legacy v1 Archive Note
-
-Earlier v1 prototypes (`board.py`, `projects.py`, `memory.py`, `interaction.py`, `organization.py`, `supervision.py`, `managers/`, `MANUAL.md`, `ORGANIZATION.md`) explored a centralized global PA with Research/Engineering department managers. They are kept in the repository for historical reference; all new workflows use `pm.py` + `skills/project-manager/SKILL.md`.
