@@ -31,8 +31,9 @@ Any Project Directory (e.g., HZA / HGTD / Sensor DB)
 
 | File | Purpose |
 |---|---|
-| [`pm.py`](pm.py) | Standalone Python 3.11+ CLI (standard library only) managing `.pm/` state and auto-rendering `BOARD.md` & `HANDOFF.md` |
-| [`skills/project-manager/SKILL.md`](skills/project-manager/SKILL.md) | Reusable skill for Manager appointment, auto-pin/unpin handover, write-through discipline, and worker orchestration |
+| [`skills/project-manager/scripts/pm.py`](skills/project-manager/scripts/pm.py) | Standalone Python 3.11+ CLI (standard library only, bundled inside the skill) managing `.pm/` state and auto-rendering `BOARD.md` & `HANDOFF.md` |
+| [`pm.py`](pm.py) | Root thin wrapper delegating to `skills/project-manager/scripts/pm.py` |
+| [`skills/project-manager/SKILL.md`](skills/project-manager/SKILL.md) | Self-contained skill for Manager appointment, auto-pin/unpin handover, write-through discipline, and worker orchestration |
 | [`AGENTS.md`](AGENTS.md) | Workspace operating rules aligned with the per-project Manager model |
 | [`tests/test_pm.py`](tests/test_pm.py) | Unit tests covering initialization, handover, dependencies, decisions, memory, and board rendering |
 

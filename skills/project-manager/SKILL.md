@@ -17,7 +17,7 @@ Every project is self-contained — no global PA layer is required:
 - `.pm/MEMORY.md` — compounding project memory (standing constraints, verified commands, mistakes never to repeat)
 - `.pm/HANDOFF.md` — ≤1-page live snapshot for instant lossless handover
 
-Locate `pm.py` in this repository (or the user's configured `personal_agent` path).
+Locate `scripts/pm.py` inside this skill's directory (next to this `SKILL.md`, e.g., `~/.agents/skills/project-manager/scripts/pm.py`). All `pm.py` commands below refer to that bundled script — no separate installation or `PATH` setup is needed.
 
 ---
 

@@ -7,16 +7,27 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PM = ROOT / "pm.py"
+BUNDLED_PM = ROOT / "skills" / "project-manager" / "scripts" / "pm.py"
 
 
 class TestPM(unittest.TestCase):
-    def run_pm(self, project_dir: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    def run_pm(self, project_dir: Path, *args: str, check: bool = True, script: Path = PM) -> subprocess.CompletedProcess:
         return subprocess.run(
-            [sys.executable, str(PM), "--root", str(project_dir), *args],
+            [sys.executable, str(script), "--root", str(project_dir), *args],
             capture_output=True,
             text=True,
             check=check,
         )
+
+    def test_bundled_skill_script_works_standalone(self) -> None:
+        self.assertTrue(BUNDLED_PM.exists())
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "standalone"
+            proj.mkdir()
+            res = self.run_pm(proj, "init", "Solo", script=BUNDLED_PM)
+            out = json.loads(res.stdout)
+            self.assertEqual(out["project"], "Solo")
+            self.assertTrue((proj / ".pm" / "BOARD.md").exists())
 
     def test_init_takeover_and_git_exclude(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
