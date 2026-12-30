@@ -19,6 +19,8 @@ Every project is self-contained — no global PA layer is required:
 
 Locate `scripts/pm.py` inside this skill's directory (next to this `SKILL.md`, e.g., `~/.agents/skills/project-manager/scripts/pm.py`). All `pm.py` commands below refer to that bundled script — no separate installation or `PATH` setup is needed.
 
+For full flags and JSON outputs of the automation commands (`mount`, `install-hooks`, `check-sync`, `compact-memory`, `patrol`, `schedule`, and T3 `schedule_task` handover), read [AUTOMATION.md](AUTOMATION.md) in this directory.
+
 ---
 
 ## Phase 1: Takeover & Auto-Pin (Run Immediately on Appointment)
@@ -49,9 +51,14 @@ Locate `scripts/pm.py` inside this skill's directory (next to this `SKILL.md`, e
 4. **Reconcile in-flight workers before dispatching anything new**:
    - For every task in `running` or `in_review` that has a `worker_thread_id`, call `t3_thread_read` to inspect its real state.
    - Never restart or duplicate a task based solely on elapsed time.
+   - Check `pm.py patrol` once per session start: it sweeps stale workers, overdue tasks, sync health, and memory health, and returns `recommended_actions`. It also lists `active_schedules` (patrols scheduled by a previous manager) — re-arm any orphaned T3 `schedule_task` entries for this thread.
 
 5. **Brief the user concisely**:
    - Report: (a) takeover & pin complete, (b) any `Waiting on you` decisions, (c) active/blocked work, and (d) proposed next action.
+
+6. **One-time automation setup** (if not already present):
+   - Run `pm.py mount` once so `CLAUDE.md`/`AGENTS.md` point every future session (including workers) at `.pm/MEMORY.md`; workers see the mount and treat `.pm/` as read-only.
+   - Run `pm.py install-hooks` once to install the Stop hook (`scripts/pm_hook.py`). It silently auto-heals stale `BOARD.md`/`HANDOFF.md` and reminds the Active Manager when a delegation ran without a `pm.py` write-through. Workers are immune.
 
 ---
 
@@ -93,4 +100,5 @@ Locate `scripts/pm.py` inside this skill's directory (next to this `SKILL.md`, e
 
 When the conversation gets long, hits context limits, or feels sluggish:
 1. Run `pm.py handoff --summary "..." --next "..."` so `.pm/HANDOFF.md` and `.pm/BOARD.md` are 100% current.
-2. Tell the user: *"Context is getting heavy — open a fresh thread in this project and invoke `project-manager` to take over seamlessly; it will auto-pin itself and unpin this thread."*
+2. Run `pm.py patrol` and clear its `recommended_actions` (stale workers, empty blockers, memory compaction).
+3. Tell the user: *"Context is getting heavy — open a fresh thread in this project and invoke `project-manager` to take over seamlessly; it will auto-pin itself and unpin this thread, and the Active Schedules section in HANDOFF.md lists any scheduled patrols to re-arm."*
