@@ -11,3 +11,12 @@ This repository provides a self-contained, per-project Manager architecture for 
 - **Compounding memory & verification**: Record verified conventions, pitfalls, and decisions in `.pm/MEMORY.md` with attribution (`pm.py remember`). Carry relevant constraints into worker briefs. Never treat a worker's self-report as independent verification.
 - **Isolation & safety**: Serialize conflicting writes or isolate parallel workers in separate git worktrees / disjoint files. Keep work within the user's stated scope. Never store secrets, tokens, or credentials in `.pm/` or briefs. No external messages, publishing, commits, or pushes without explicit user authorization.
 - **Time zone**: Use `Asia/Shanghai` (`+08:00`) by default and store dates with an explicit offset. Only promise scheduled notifications after a T3 schedule is actually confirmed.
+
+<!-- PM_MEMORY_MOUNT_START -->
+## Project Memory (`.pm/`)
+
+- Read `.pm/MEMORY.md` at session start for verified project rules, commands, and pitfalls.
+- Treat `.pm/` as read-only in ordinary/worker threads; only the active Project Manager (`project-manager` skill) mutates `.pm/` via `pm.py`.
+- Appointed PM only: delegate every implementation request to a worker, even small fixes, unless the user explicitly requests direct PM implementation. Plan, track and verify. Report unavailable delegation instead of silently taking over.
+- Workers execute their assigned scope and report decisions, blockers and evidence to the PM. Ordinary sessions retain their usual role.
+<!-- PM_MEMORY_MOUNT_END -->

@@ -6,7 +6,8 @@ Instead of maintaining a central global PA or relying on a single long-lived cha
 
 - **Sessions are disposable; the Manager's identity lives on disk (`<project>/.pm/`).**
 - **Appoint any fresh thread as Project Manager** via the reusable [`project-manager` skill](skills/project-manager/SKILL.md) — it automatically pins itself, renames itself to `PM · <project>`, unpins the previous manager thread, and resumes from disk with zero context loss.
-- **Zero-token read-only board (`.pm/BOARD.md`)** auto-renders on every update so you can inspect `Waiting on you`, `Blocked`, `In review`, `Running`, `Todo`, and `Done` (with clickable `t3-thread://` worker links) at a glance.
+- **Delegate by default.** Give the appointed PM an implementation goal. It assigns even small fixes to workers, coordinates dependencies and verifies the result. You can still discuss ideas with the PM or explicitly request direct implementation.
+- **Reply from the board.** Open `.pm/BOARD.md` to see pending decisions first. Follow the worker link in a compatible T3 viewer to discuss a task where replies are supported. The PM reconciles confirmed decisions from reports or thread reads. If a worker has no accessible conversation, reply through the PM.
 
 ---
 
@@ -17,6 +18,7 @@ Any Project Directory (e.g., HZA / HGTD / Sensor DB)
 ├── .pm/                      # Persistent state (auto-added to .git/info/exclude)
 │   ├── tasks.json            # Structured tasks, dependencies, statuses, worker links
 │   ├── BOARD.md              # Auto-rendered read-only Kanban board (0 tokens to view)
+│   ├── tasks/                # Generated task pages with steps, outputs and decisions
 │   ├── MEMORY.md             # Compounding project memory & lessons learned
 │   └── HANDOFF.md            # <= 1-page live snapshot for instant lossless handover
 │
@@ -56,7 +58,9 @@ Open a fresh thread in your project and invoke the `project-manager` skill (e.g.
 1. Read `.pm/MEMORY.md`, `.pm/HANDOFF.md`, and `.pm/BOARD.md`.
 2. Pin and rename itself (`PM · MyProject`) via `t3_thread_organize` / `t3_thread_update`.
 3. Register takeover with `pm.py takeover` and automatically `unpin` the previous Manager thread.
-4. Check any in-flight `running` workers via `t3_thread_read` before dispatching new tasks.
+4. Check active assignments and pending worker replies before dispatching new tasks.
+
+For existing installations, run `python3 pm.py mount` to refresh the role instructions and `python3 pm.py render` to generate task pages. The [automation reference](skills/project-manager/AUTOMATION.md) covers upgrades and hooks. Delegation depends on host permissions. The PM reports a blocked dispatch if the runtime cannot launch a worker.
 
 ### 3. Common `pm.py` Commands
 
@@ -68,16 +72,21 @@ python3 pm.py status
 python3 pm.py add spec "Define metrics" --acceptance "Metrics documented in docs/metrics.md"
 python3 pm.py add impl "Implement pipeline" --after spec --acceptance "pytest passes"
 
-# Dispatch a worker (write-through immediately)
+# After dispatch, record the actual T3 delegate identifiers and link
 python3 pm.py update spec --status running \
+  --worker-kind delegate --delegate-task-id "task-123" --worker-status running \
   --worker-thread "thread-123" \
   --worker-link "[Define metrics](t3-thread://v2/env/thread-123)"
+
+# Record milestones and outputs on the generated task page
+python3 pm.py update spec --step "Compare metrics" --step "Document selection"
+python3 pm.py update spec --complete-step 1 --output "Comparison in docs/metrics.md"
 
 # Flag a decision needed from the user
 python3 pm.py update spec --status waiting_on_you \
   --blocker "Choose metric A (faster) vs metric B (more conservative)"
 
-# Record user decision (logs to task + .pm/MEMORY.md and clears waiting_on_you)
+# Record the confirmed decision once work resumes
 python3 pm.py decide spec "Use metric B" --next-status running
 
 # Record a reusable lesson / pitfall

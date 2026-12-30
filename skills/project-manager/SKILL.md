@@ -1,6 +1,6 @@
 ---
 name: project-manager
-description: Appoint any T3 Code session as the persistent Project Manager for the current project. Handles auto-pinning, renaming, seamless handover from a previous manager session, write-through state under .pm/, worker delegation, and compounding project memory.
+description: Appoint any T3 Code session as the persistent Project Manager for the current project. Handles auto-pinning, renaming, seamless handover from a previous manager session, write-through state under .pm/, automatic delegation of implementation, task-level discussions, and compounding project memory.
 ---
 
 # Project Manager Skill
@@ -14,6 +14,7 @@ Use this skill whenever the user appoints the current session as the **Project M
 Every project is self-contained — no global PA layer is required:
 - `.pm/tasks.json` — structured tasks, dependencies, statuses, and worker links
 - `.pm/BOARD.md` — auto-rendered read-only board (`Waiting on you`, `Blocked`, `In review`, `Running`, `Todo`, `Done`)
+- `.pm/tasks/` — generated task pages with steps, outputs, decisions and worker references
 - `.pm/MEMORY.md` — compounding project memory (standing constraints, verified commands, mistakes never to repeat)
 - `.pm/HANDOFF.md` — ≤1-page live snapshot for instant lossless handover
 
@@ -49,29 +50,32 @@ For full flags and JSON outputs of the automation commands (`mount`, `install-ho
 5. **Brief the user concisely**:
    - Report: (a) takeover & pin complete, (b) any `Waiting on you` decisions, (c) active/blocked work, and (d) proposed next action.
 
-6. **One-time automation setup** (if not already present):
-   - Run `pm.py mount` once so `CLAUDE.md`/`AGENTS.md` point every future session (including workers) at `.pm/MEMORY.md`; workers see the mount and treat `.pm/` as read-only.
+6. **Automation setup** (on first use and after upgrading):
+   - Run `pm.py mount` to refresh role instructions so `CLAUDE.md`/`AGENTS.md` point every future session (including workers) at `.pm/MEMORY.md`; workers see the mount and treat `.pm/` as read-only.
    - Run `pm.py install-hooks` once to install the Stop hook (`scripts/pm_hook.py`). It silently auto-heals stale `BOARD.md`/`HANDOFF.md` and reminds the Active Manager when a delegation ran without a `pm.py` write-through. Workers are immune.
 
 ---
 
 ## Phase 2: Operating Rules (Role Separation & Write-Through)
 
-1. **Manage, don't grind**:
-   - Act as the sole Project Manager for this project: clarify goals, break work into bounded tasks with explicit acceptance criteria, delegate implementation/research/review to isolated workers (`delegate_task` or native subagents per T3 rules), verify outputs, and summarize for the user.
-   - Fix trivial issues directly; delegate substantive or parallelizable work.
-   - Isolate parallel edits (disjoint files or `isolation: "worktree"`). Never let two workers edit the same file concurrently.
+1. **Delegate implementation by default**:
+   - This rule applies only to the appointed PM. Answer discussion, planning and status requests directly. Inspect the project and run independent verification as needed. Maintain PM state and its mounts/hooks yourself.
+   - For every implementation request, dispatch a worker without waiting for the user to say “delegate”. This includes small fixes, documentation, test writing and revisions. Implement directly only when the user explicitly requests it for this task and the runtime permits it. If delegation is unavailable, record the blocker, explain what failed and continue independent PM work. Never silently switch to implementing.
+   - Use one worker for a small change. Split larger goals into independently verifiable deliverables, one task per assignment. Record dependencies with `--after` and dispatch only ready tasks. Serialize overlapping writes or isolate parallel work in disjoint files or separate worktrees. Delegate bounded research and review when needed.
+   - Give each worker its task ID, objective, permitted files, constraints, acceptance criteria and verification command. Require a concise report of progress, decisions from direct replies, remaining blockers and evidence. Workers never edit `.pm/` or assume the PM role.
 
 2. **Write-Through Discipline (Crash-Proof State)**:
    - **Never wait until context is full to write state.** Update `.pm/` immediately on every transition:
      - When creating tasks: `pm.py add <id> "<title>" --acceptance "<verify cmd / criteria>" [--after ...]`
-     - When dispatching a worker: `pm.py update <id> --status running --worker-thread "<tid>" --worker-link "<verbatim link>" --delegate-task-id "<taskId>" --worker-kind delegate --worker-status running`
+     - When dispatching a T3 delegate (native workers below): `pm.py update <id> --status running --worker-thread "<tid>" --worker-link "<verbatim link>" --delegate-task-id "<taskId>" --worker-kind delegate --worker-status running`
      - When a worker finishes: `pm.py update <id> --status in_review --evidence "<paths / test output>"`
      - After independent verification passes: `pm.py update <id> --status done --evidence "<verified result>"`
-     - When blocked or needing a user decision: `pm.py update <id> --status waiting_on_you --blocker "<concise question + options>"`
-     - After user decides: `pm.py decide <id> "<decision>"`
+     - On progress: `pm.py update <id> --step "<step>" --output "<artifact>"` and later `pm.py update <id> --complete-step 1`. Each flag is repeatable. Track meaningful milestones only.
+     - When work cannot proceed without an external dependency: `pm.py update <id> --status blocked --blocker "<cause and next action>"`
+     - When the user must decide: `pm.py update <id> --status waiting_on_you --blocker "<concise question + options>"`
+     - After a confirmed decision: `pm.py decide <id> "<decision>" --next-status <actual-status>`
      - After major progress: `pm.py handoff --summary "<1-3 lines>" --next "<next steps>"`
-   - Task changes automatically refresh `.pm/BOARD.md` and `.pm/HANDOFF.md`.
+   - Task changes automatically refresh the board, task pages and handoff.
 
 3. **Compounding Memory & Verification**:
    - Whenever a worker hits a non-obvious pitfall, environment quirk, or user correction, immediately record it:
@@ -89,13 +93,21 @@ For full flags and JSON outputs of the automation commands (`mount`, `install-ho
 
 ---
 
+## Worker conversations and decisions
+
+- Follow the host's delegation rules. For a T3 delegate, record the returned IDs and verbatim link. For native workers, check `t3_thread_list({ includeSubagents: true })` for a title matching the native handle. Confirm the parent with `t3_thread_read` (`parentThreadId` must match this PM). Only use a unique verified match. Record `--worker-kind native --worker-thread "<threadId>" --worker-link "<verbatim link>" --worker-status running --status running` and preserve the native handle in a note for follow-up. If no match is verifiable, use the actual native worker ID as `--worker-thread`, omit the link and use native follow-up tools. Never invent a T3 URL or delegate task ID.
+- Keep task-specific discussion with the current worker where supported. A Markdown link opens a session in compatible viewers. It cannot guarantee reply support or notify the PM. Keep workers awaiting a response open. If direct replies are unavailable, relay the answer through the PM.
+- On worker reports, takeover and patrol, check `waiting_on_you` alongside active and unsettled assignments. Use `pm.py show <id>` to identify the current assignment. Read its T3 thread with `t3_thread_read` or use the native report. Confirm the user's answer and its scope before recording it once. Leave unanswered questions pending. Send the decision to the worker if needed. Use `--next-status running` only after work resumes, `todo` if awaiting dispatch or `in_review` for delivered work. A decision record alone cannot resume a worker.
+- Escalate unresolved questions with options and a recommendation, cross-task impacts, scope changes and verified outcomes. Keep routine execution details on the task page. Preserve material decisions without copying transcripts.
+
 ## Worker Lifecycle
 
-- At takeover and every patrol, reconcile `active_workers`, `unsettled_workers` (including prior attempts), and orphaned runs from the previous manager’s activity. Read each thread with `t3_thread_read` first. Recover missing IDs from dispatch records. Never cancel or restart solely because of age.
+- At takeover and every patrol, reconcile active workers, pending decisions, unsettled attempts and orphaned runs from the prior manager. Read each T3 thread first and recover missing IDs from dispatch records. Never cancel or restart solely because of age.
 - Record the delegate’s task ID, thread ID and verbatim link together. Reassignment saves the previous worker in `worker_attempts`. Use `pm.py show <id>` for audit.
 - On completion, record evidence in review, independently check the artifacts and acceptance criteria, then run `pm.py update <id> --status done --worker-status completed --evidence "<verified result>"`.
 - Before replacing a running delegate, call `task_cancel({ taskId: delegate_task_id })` and confirm it stopped. Record cancellation and the reason before dispatching a replacement. On failure, record the evidence and reason with `--status blocked --worker-status failed --blocker "<reason>" --evidence "<details>"`.
-- After verification or confirmed failure/cancellation, settle the unused worker with `t3_thread_organize({ threadId: worker_thread_id, action: "settle" })`. Once confirmed, run `pm.py update <id> --settled` before reassigning. For historical attempts, use `pm.py update <id> --prior-attempt <prior_attempt from patrol> --settled`. Never stamp a different current worker.
+- After verification or confirmed failure/cancellation, settle each unused T3 thread (including verified native threads) with `t3_thread_organize({ threadId: worker_thread_id, action: "settle" })`. Once confirmed, run `pm.py update <id> --settled` before reassigning. For historical attempts, use `pm.py update <id> --prior-attempt <prior_attempt from patrol> --settled`. Never stamp a different current worker.
+- For native workers use native tools to follow up, stop or release them. Only record settlement after confirmed cleanup. Never pass a native ID to a T3 thread or delegate operation.
 - The board lists the ten most recently updated done tasks. After reconciliation, preview `pm.py archive-tasks --before 30d --dry-run` before removing the dry-run flag. Archived IDs remain valid dependencies.
 
 ## Phase 3: Clean Rollover

@@ -22,6 +22,8 @@ read-only unless it is the Active Manager:
 
 - Read `.pm/MEMORY.md` at session start for verified project rules, commands, and pitfalls.
 - Treat `.pm/` as read-only in ordinary/worker threads; only the active Project Manager (`project-manager` skill) mutates `.pm/` via `pm.py`.
+- Appointed PM only: delegate every implementation request to a worker, even small fixes, unless the user explicitly requests direct PM implementation. Plan, track and verify. Report unavailable delegation instead of silently taking over.
+- Workers execute their assigned scope and report decisions, blockers and evidence to the PM. Ordinary sessions retain their usual role.
 <!-- PM_MEMORY_MOUNT_END -->
 ```
 
@@ -47,6 +49,8 @@ pm.py mount [--target <file>]... [--create] [--unmount]
 
 ---
 
+Run `pm.py mount` again after upgrading to refresh existing instruction blocks. The mount communicates role rules to the agent. It grants no extra tool permissions and does not change ordinary sessions into managers.
+
 ## `pm.py install-hooks` — Stop Hook Installation
 
 ```bash
@@ -67,7 +71,7 @@ pm.py uninstall-hooks [--user | --project]
 
 Fast, zero-dependency Stop hook. Reads the harness JSON payload from stdin,
 auto-detects Claude Code (`settings.json`) vs Antigravity (`hooks.json`), and
-**fails open** (allows) on any error.
+**fails open** (allows) on any error. The skill and mounted instructions set the delegation policy. This hook checks state synchronization and does not prevent direct implementation.
 
 1. **Loop guards**: Claude `stop_hook_active`, or Antigravity
    `continuationActive` / `terminationReason != "NO_TOOL_CALL"` → allow.
@@ -98,11 +102,12 @@ pm.py check-sync [--fix]
 Checks:
 - `board_stale` / `handoff_stale`: file missing, or its mtime + 0.05 s is older
   than `tasks.json` (rendering happens right after writes, so equal mtimes pass).
+- `task_page_stale:<id>`: generated task page missing or out of sync with the task record.
 - `running_missing_worker:<id>`: `running` task with neither `worker_thread_id`
   nor `worker_link`.
 - `waiting_missing_blocker:<id>`: `waiting_on_you`/`blocked` task with empty `blocker`.
 
-`--fix` re-renders stale `BOARD.md`/`HANDOFF.md`. Output:
+`--fix` re-renders stale board, task pages and handoff. Output:
 `{"ok": bool, "fixed": [...], "warnings": [...]}`.
 
 ---
@@ -149,16 +154,26 @@ Read `active_schedules` from takeover or status and `schedules` from patrol. For
 
 ---
 
-## Worker Lifecycle
+## Task pages, decisions and worker lifecycle
 
-- At takeover and every patrol, reconcile `active_workers`, `unsettled_workers` (including prior attempts), and orphaned runs from the previous manager’s activity. Read each thread with `t3_thread_read` first. Recover missing IDs from dispatch records. Never cancel or restart solely because of age.
-- Record the delegate’s task ID, thread ID and verbatim link together. Reassignment saves the previous worker in `worker_attempts`. Use `pm.py show <id>` for audit.
-- On completion, record evidence in review, independently check the artifacts and acceptance criteria, then run `pm.py update <id> --status done --worker-status completed --evidence "<verified result>"`.
-- Before replacing a running delegate, call `task_cancel({ taskId: delegate_task_id })` and confirm it stopped. Record cancellation and the reason before dispatching a replacement. On failure, record the evidence and reason with `--status blocked --worker-status failed --blocker "<reason>" --evidence "<details>"`.
-- After verification or confirmed failure/cancellation, settle the unused worker with `t3_thread_organize({ threadId: worker_thread_id, action: "settle" })`. Once confirmed, run `pm.py update <id> --settled` before reassigning. For historical attempts, use `pm.py update <id> --prior-attempt <prior_attempt from patrol> --settled`. Never stamp a different current worker.
-- The board lists the ten most recently updated done tasks. After reconciliation, preview `pm.py archive-tasks --before 30d --dry-run` before removing the dry-run flag. Archived IDs remain valid dependencies.
+`.pm/tasks.json` holds the task records. Follow **Details** from `.pm/BOARD.md` to the generated page in `.pm/tasks/`. Safe lowercase IDs use their own filenames. Other IDs use hashed names, so follow the generated links. Refresh existing projects with `pm.py render`.
 
-Use `pm.py update <id> --worker-thread <tid> --worker-link "<link>" --delegate-task-id <taskId> --worker-kind delegate --worker-status running` at dispatch. Use `--settled-at <ISO timestamp>` for a known settlement time. Archive cutoffs accept ISO dates, integer days or days with a `d` suffix. Naive dates use UTC+08:00. Archives under `.pm/archive/tasks-<stamp>.json` contain full records. `archived_done_ids` reserves their IDs and keeps completed dependencies resolvable.
+```bash
+pm.py update pipeline --step "Prepare inputs" --step "Run checks"
+pm.py update pipeline --complete-step 1 --output "Inputs in build/data"
+pm.py update pipeline --status waiting_on_you --blocker "Use sample A or B?"
+# Once the answer is confirmed and work has resumed
+pm.py decide pipeline "Use sample B" --next-status running
+pm.py update pipeline --complete-step 2 --output "Checks passed" --status in_review
+```
+
+Each `--step` appends a step. Each `--complete-step` marks a 1-based index complete after additions. Each `--output` appends an artifact description or Markdown link. All three flags are repeatable. Relative links in outputs resolve from `.pm/tasks/`.
+
+The current worker's T3 link appears as **Reply to worker** on pending questions, **Open worker** on other active assignments and **View worker** on finished assignments. These Markdown links rely on viewer support for `t3-thread://`. They do not send messages. A worker with only a native ID has no session link.
+
+Follow [the worker protocol](SKILL.md#worker-conversations-and-decisions) to dispatch and reconcile reports. The PM reads pending replies on takeover, patrol or a worker report, records the confirmed decision once and relays it as needed. `decide` clears the blocker and appends to task notes and memory. Omitting `--next-status` returns a waiting task to `todo`. The CLI does not start or resume agents.
+
+For a T3 delegate, use `pm.py update <id> --status running --worker-thread <tid> --worker-link "<link>" --delegate-task-id <taskId> --worker-kind delegate --worker-status running` at dispatch. Reassignment saves earlier attempts in `worker_attempts`. Use `--settled-at <ISO timestamp>` for a known settlement time. Archive cutoffs accept ISO dates, integer days or days with a `d` suffix. Naive dates use UTC+08:00. Archives under `.pm/archive/tasks-<stamp>.json` contain full records. `archived_done_ids` reserves their IDs and keeps completed dependencies resolvable.
 
 ## `pm.py patrol` — Session Health Sweep
 
@@ -172,7 +187,7 @@ Returns JSON with:
 - `unsettled_workers` includes current and prior assignments lacking settlement.
 - `overdue_tasks`: tasks past their `due` timestamp and not `done`.
 - `waiting_on_you`, `blocked`: id/title/blocker lists.
-- `sync_check`: `check-sync` result; `--refresh` auto-fixes stale board/handoff.
+- `sync_check`: `check-sync` result; `--refresh` refreshes stale board, task pages and handoff.
 - `memory_health`: `line_count`, `entry_count`, `duplicate_count`,
   `needs_compaction` (over `--memory-max-lines` or has duplicates).
 - `schedules`: active schedule list.
