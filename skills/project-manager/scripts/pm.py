@@ -14,6 +14,7 @@ import os
 import re
 import shlex
 import sys
+import tempfile
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
@@ -40,9 +41,9 @@ STATUS_SECTIONS = (
 
 # Commands that mutate project state; when one runs, the harness session ID
 # (CLI flag or CLAUDE_SESSION_ID / ANTIGRAVITY_CONVERSATION_ID) is recorded in
-# state["manager"]["session_ids"] so pm_hook.py can identify the Active Manager.
+# state["manager"]["session_ids"] as history. Only takeover assigns active identity.
 MUTATING_COMMANDS = frozenset(
-    {"init", "takeover", "add", "update", "decide", "remember", "handoff",
+    {"init", "archive-tasks", "add", "update", "decide", "remember", "handoff",
      "compact-memory", "schedule"}
 )
 
@@ -104,13 +105,21 @@ def load_state(root: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def atomic_write(path: Path, text: str) -> None:
+    stream = tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False)
+    temp = Path(stream.name)
+    try:
+        with stream:
+            stream.write(text)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def save_state(root: Path, state: dict[str, Any]) -> None:
     state["updated_at"] = now_iso()
     pm_dir(root).mkdir(parents=True, exist_ok=True)
-    tasks_path(root).write_text(
-        json.dumps(state, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    atomic_write(tasks_path(root), json.dumps(state, indent=2, ensure_ascii=False) + "\n")
     render_board(root, state)
 
 
@@ -161,6 +170,11 @@ def render_board(root: Path, state: dict[str, Any]) -> Path:
             lines.append("_None._")
             lines.append("")
             continue
+        if status_key == "done":
+            group = sorted(reversed(group), key=task_time, reverse=True)
+            if len(group) > 10:
+                lines.extend([f"Showing the latest 10. {len(group) - 10} older done tasks omitted.", ""])
+                group = group[:10]
         for t in group:
             meta: list[str] = []
             if t.get("due"):
@@ -185,7 +199,7 @@ def render_board(root: Path, state: dict[str, Any]) -> Path:
         lines.append("")
 
     out = board_path(root)
-    out.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    atomic_write(out, "\n".join(lines).rstrip() + "\n")
     return out
 
 
@@ -266,7 +280,7 @@ def render_handoff(
     lines.extend(["## Next Steps", "", ho.get("next_steps") or "_None recorded._", ""])
 
     out = handoff_path(root)
-    out.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    atomic_write(out, "\n".join(lines).rstrip() + "\n")
     return out
 
 
@@ -289,6 +303,8 @@ def find_task(state: dict[str, Any], task_id: str) -> dict[str, Any]:
     for t in state.get("tasks", []):
         if t["id"] == task_id:
             return t
+    if task_id in state.get("archived_done_ids", []):
+        return {"id": task_id, "status": "done", "archived": True}
     raise SystemExit(f"Error: task `{task_id}` not found.")
 
 
@@ -303,14 +319,19 @@ def record_manager_session(root: Path, session_id: str) -> None:
         return
     state = load_state(root)
     mgr = state.setdefault("manager", {})
+    if track_session(mgr, session_id):
+        save_state(root, state)
+
+
+def track_session(mgr: dict[str, Any], session_id: str) -> bool:
     ids = mgr.setdefault("session_ids", [])
-    changed = session_id not in ids or ids[-1] != session_id
+    if ids and ids[-1] == session_id:
+        return False
     if session_id in ids:
         ids.remove(session_id)
     ids.append(session_id)
     del ids[:-MAX_SESSION_IDS]
-    if changed:
-        save_state(root, state)
+    return True
 
 
 def resolve_session_id(args: argparse.Namespace) -> str:
@@ -511,11 +532,12 @@ def compact_entries(
     entries: list[dict[str, Any]], keep_decisions_per_task: int
 ) -> tuple[list[dict[str, Any]], int, int]:
     """Deduplicate identical entries and supersede old per-task decisions."""
-    groups: dict[tuple[str, str], dict[str, Any]] = {}
-    order: list[tuple[str, str]] = []
+    groups: dict[tuple[str, str, str], dict[str, Any]] = {}
+    order: list[tuple[str, str, str]] = []
     deduplicated = 0
     for e in entries:
-        key = (e["cat"].lower(), e["norm"])
+        category = e["cat"].lower()
+        key = (category, e["tag"] if category == "decision" else "", e["norm"])
         if key in groups:
             deduplicated += 1
             old = groups[key]
@@ -609,9 +631,43 @@ def parse_ts(value: str | None) -> datetime | None:
     if not value:
         return None
     try:
-        return datetime.fromisoformat(value)
+        ts = datetime.fromisoformat(value)
+        return ts if ts.tzinfo else ts.replace(tzinfo=SHANGHAI_TZ)
     except ValueError:
         return None
+
+
+def task_time(task: dict[str, Any]) -> datetime:
+    ts = parse_ts(task.get("updated_at") or task.get("created_at"))
+    return ts or datetime.min.replace(tzinfo=SHANGHAI_TZ)
+
+
+def cmd_archive_tasks(args: argparse.Namespace) -> None:
+    root = Path(args.root).resolve()
+    state = load_state(root)
+    now = datetime.now(SHANGHAI_TZ)
+    if re.fullmatch(r"[0-9]+d?", args.before):
+        cutoff = now - timedelta(days=int(args.before.removesuffix("d")))
+    else:
+        cutoff = parse_ts(args.before)
+    if cutoff is None:
+        raise SystemExit("Expected an ISO date or number of days.")
+    selected = []
+    for task in state["tasks"]:
+        updated = parse_ts(task.get("updated_at") or task.get("created_at"))
+        if task.get("status") == "done" and updated and updated < cutoff:
+            selected.append(task)
+    ids = [t["id"] for t in selected]
+    archive = pm_dir(root) / "archive" / f"tasks-{now:%Y%m%d-%H%M%S-%f}.json"
+    if selected and not args.dry_run:
+        archive.parent.mkdir(exist_ok=True)
+        atomic_write(archive, json.dumps(selected, indent=2, ensure_ascii=False) + "\n")
+        state.setdefault("archived_done_ids", []).extend(ids)
+        removed = set(ids)
+        state["tasks"] = [t for t in state["tasks"] if t["id"] not in removed]
+        save_state(root, state)
+        render_handoff(root, state)
+    print(json.dumps({"ids": ids, "dry_run": args.dry_run, "archive": str(archive) if ids else None}))
 
 
 def cmd_init(args: argparse.Namespace) -> None:
@@ -655,7 +711,8 @@ def cmd_init(args: argparse.Namespace) -> None:
 
     mem = memory_path(root)
     if not mem.exists() or args.force:
-        mem.write_text(
+        atomic_write(
+            mem,
             f"# Project Memory — {state['project']['name']}\n\n"
             "Keep this file concise and high-signal: standing constraints, verified "
             "commands/paths, key decisions, and mistakes never to repeat.\n\n"
@@ -663,7 +720,6 @@ def cmd_init(args: argparse.Namespace) -> None:
             "- Manager plans, delegates, verifies, and updates `.pm/` on every state change (write-through).\n"
             "- Workers execute bounded tasks in isolation and never edit `.pm/` directly.\n\n"
             "## Decisions & Lessons\n\n",
-            encoding="utf-8",
         )
 
     excluded = ensure_git_exclude(root) if args.exclude_git else False
@@ -683,20 +739,20 @@ def cmd_takeover(args: argparse.Namespace) -> None:
     state = load_state(root)
     mgr = state.setdefault("manager", {})
     prev_id = mgr.get("thread_id")
-    if prev_id == args.thread_id:
+    same_thread = prev_id == args.thread_id
+    if same_thread:
         prev_id = mgr.get("previous_thread_id")
 
     mgr["previous_thread_id"] = prev_id
     mgr["thread_id"] = args.thread_id
-    mgr["link"] = args.link or mgr.get("link")
+    mgr["link"] = args.link if args.link is not None else (mgr.get("link", "") if same_thread else "")
     mgr["title"] = args.title or f"PM · {state['project']['name']}"
     mgr["updated_at"] = now_iso()
-    if args.session_id:
-        ids = mgr.setdefault("session_ids", [])
-        if args.session_id in ids:
-            ids.remove(args.session_id)
-        ids.append(args.session_id)
-        del ids[:-MAX_SESSION_IDS]
+    session = resolve_session_id(args)
+    if session or not same_thread:
+        mgr["active_session_id"] = session
+    if session:
+        track_session(mgr, session)
 
     save_state(root, state)
     render_handoff(root, state)
@@ -761,6 +817,7 @@ def cmd_add(args: argparse.Namespace) -> None:
     root = Path(args.root).resolve()
     state = load_state(root)
     existing_ids = {t["id"] for t in state["tasks"]}
+    existing_ids.update(state.get("archived_done_ids", []))
     if args.id in existing_ids:
         raise SystemExit(f"Error: task `{args.id}` already exists.")
 
@@ -795,6 +852,8 @@ def cmd_update(args: argparse.Namespace) -> None:
     root = Path(args.root).resolve()
     state = load_state(root)
     task = find_task(state, args.id)
+    if task.get("archived"):
+        raise SystemExit("Archived tasks are read-only.")
 
     if args.status:
         if args.status not in VALID_STATUSES:
@@ -813,10 +872,29 @@ def cmd_update(args: argparse.Namespace) -> None:
         if args.status in ("running", "in_review", "done") and args.blocker is None:
             task["blocker"] = ""
 
-    if args.worker_thread is not None:
-        task["worker_thread_id"] = args.worker_thread
-    if args.worker_link is not None:
-        task["worker_link"] = args.worker_link
+    worker = {
+        "worker_thread_id": args.worker_thread,
+        "worker_link": args.worker_link,
+        "delegate_task_id": args.delegate_task_id,
+        "worker_kind": args.worker_kind,
+        "worker_status": args.worker_status,
+        "settled_at": now_iso() if args.settled else args.settled_at,
+    }
+    if worker["settled_at"] and not parse_ts(worker["settled_at"]):
+        raise SystemExit("Invalid settlement timestamp.")
+    target = task
+    if args.prior_attempt is not None:
+        attempts = task.get("worker_attempts", [])
+        if not 1 <= args.prior_attempt <= len(attempts):
+            raise SystemExit("Unknown prior worker attempt.")
+        if any(worker[k] is not None for k in ("worker_thread_id", "worker_link", "delegate_task_id", "worker_kind")):
+            raise SystemExit("Cannot reassign a historical worker.")
+        target = attempts[args.prior_attempt - 1]
+    elif any(task.get(k) and worker[k] is not None and worker[k] != task[k]
+           for k in ("worker_thread_id", "worker_link", "delegate_task_id")):
+        previous = {k: task.pop(k, "") for k in worker}
+        task.setdefault("worker_attempts", []).append(previous)
+    target.update({k: v for k, v in worker.items() if v is not None})
     if args.blocker is not None:
         task["blocker"] = args.blocker
     if args.evidence is not None:
@@ -838,6 +916,8 @@ def cmd_decide(args: argparse.Namespace) -> None:
     root = Path(args.root).resolve()
     state = load_state(root)
     task = find_task(state, args.id)
+    if task.get("archived"):
+        raise SystemExit("Archived tasks are read-only.")
     ts = now_iso()
     task.setdefault("notes", []).append(
         {"at": ts, "text": f"Decision: {args.decision}"}
@@ -853,8 +933,8 @@ def cmd_decide(args: argparse.Namespace) -> None:
 
     mem = memory_path(root)
     if mem.exists():
-        with mem.open("a", encoding="utf-8") as f:
-            f.write(f"- [{ts}] **decision** (`{task['id']}`): {args.decision}\n")
+        line = f"- [{ts}] **decision** (`{task['id']}`): {args.decision}\n"
+        atomic_write(mem, mem.read_text(encoding="utf-8") + line)
     print(f"Recorded decision for `{task['id']}` -> {task['status']}")
 
 
@@ -865,10 +945,8 @@ def cmd_remember(args: argparse.Namespace) -> None:
     src = f" _(source: {args.source})_" if args.source else ""
     line = f"- [{ts}] **{args.category}**: {args.text}{src}\n"
     mem = memory_path(root)
-    if not mem.exists():
-        mem.write_text("# Project Memory\n\n## Decisions & Lessons\n\n", encoding="utf-8")
-    with mem.open("a", encoding="utf-8") as f:
-        f.write(line)
+    original = mem.read_text(encoding="utf-8") if mem.exists() else "# Project Memory\n\n## Decisions & Lessons\n\n"
+    atomic_write(mem, original + line)
     print(f"Appended to {mem}")
 
 
@@ -952,25 +1030,38 @@ def hook_command(script: Path | None = None) -> str:
     return f"python3 {shlex.quote(str(target))}"
 
 
+def is_pm_handler(handler: Any, command: str) -> bool:
+    if not isinstance(handler, dict):
+        return False
+    cmd = handler.get("command")
+    if handler.get("key") == HOOK_KEY or cmd == command:
+        return True
+    try:
+        parts = shlex.split(cmd or "")
+    except ValueError:
+        return False
+    if not parts:
+        return False
+    executable = Path(parts[0]).name
+    return executable == "pm_hook.py" or bool(
+        re.fullmatch(r"python(?:3(?:[.]\d+)?)?", executable)
+        and len(parts) > 1 and Path(parts[1]).name == "pm_hook.py"
+    )
+
+
 def update_claude_settings(path: Path, command: str, uninstall: bool) -> bool:
     before = path.read_text(encoding="utf-8") if path.exists() else None
     data: dict[str, Any] = json.loads(before) if before else {}
 
-    def is_our_entry(entry: Any) -> bool:
-        if not isinstance(entry, dict):
-            return False
-        for h in entry.get("hooks", []) or []:
-            if isinstance(h, dict) and (
-                h.get("key") == HOOK_KEY
-                or h.get("command") == command
-                or "pm_hook.py" in str(h.get("command", ""))
-            ):
-                return True
-        return False
-
     hooks = data.setdefault("hooks", {})
-    stop = hooks.get("Stop", [])
-    kept = [e for e in stop if not is_our_entry(e)]
+    kept = []
+    for entry in hooks.get("Stop", []):
+        if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
+            kept.append(entry)
+            continue
+        handlers = [h for h in entry["hooks"] if not is_pm_handler(h, command)]
+        if handlers or not entry["hooks"]:
+            kept.append({**entry, "hooks": handlers})
     if not uninstall:
         kept.append(
             {
@@ -998,23 +1089,24 @@ def update_agent_hooks(path: Path, command: str, uninstall: bool) -> bool:
     """Update Antigravity hooks.json (top-level <hook-name> -> Stop: [handlers])."""
     before = path.read_text(encoding="utf-8") if path.exists() else None
     data: dict[str, Any] = json.loads(before) if before else {}
-    # Clean up any legacy nested `hooks.pm-state-sync` shape if present.
-    if isinstance(data.get("hooks"), dict) and HOOK_KEY in data["hooks"]:
-        data["hooks"].pop(HOOK_KEY, None)
-        if not data["hooks"]:
-            data.pop("hooks", None)
-    if uninstall:
-        data.pop(HOOK_KEY, None)
-    else:
-        data[HOOK_KEY] = {
-            "Stop": [
-                {
-                    "type": "command",
-                    "command": command,
-                    "timeout": 10,
-                }
-            ]
-        }
+    for container in (data, data.get("hooks")):
+        if not isinstance(container, dict) or HOOK_KEY not in container:
+            continue
+        group = container[HOOK_KEY]
+        if "Stop" in group:
+            handlers = [h for h in group["Stop"] if not is_pm_handler(h, command)]
+            if handlers:
+                group["Stop"] = handlers
+            else:
+                del group["Stop"]
+        if not group:
+            del container[HOOK_KEY]
+    if data.get("hooks") == {}:
+        del data["hooks"]
+    if not uninstall:
+        data.setdefault(HOOK_KEY, {}).setdefault("Stop", []).append(
+            {"type": "command", "command": command, "timeout": 10}
+        )
     after = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
     if after != (before or ""):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1025,6 +1117,7 @@ def update_agent_hooks(path: Path, command: str, uninstall: bool) -> bool:
 
 def cmd_install_hooks(args: argparse.Namespace) -> None:
     root = Path(args.root).resolve()
+    args.uninstall = args.uninstall or args.command == "uninstall-hooks"
     script = resolve_hook_script(user_scope=bool(args.user))
     command = hook_command(script)
     if args.user:
@@ -1080,7 +1173,7 @@ def cmd_compact_memory(args: argparse.Namespace) -> None:
         archive = archive_dir / f"MEMORY-{ts}.md"
         archive.write_text(original, encoding="utf-8")
         archived_to = str(archive)
-        mem.write_text(new_text, encoding="utf-8")
+        atomic_write(mem, new_text)
     print(
         json.dumps(
             {
@@ -1159,8 +1252,17 @@ def cmd_patrol(args: argparse.Namespace) -> None:
     tasks = state.get("tasks", [])
 
     active_workers: list[dict[str, Any]] = []
+    unsettled_workers = []
+    fields = ("worker_thread_id", "worker_link", "delegate_task_id", "worker_kind", "worker_status")
     overdue_tasks: list[dict[str, Any]] = []
     for t in tasks:
+        for number, attempt in enumerate([*t.get("worker_attempts", []), t], 1):
+            if not attempt.get("settled_at") and any(attempt.get(k) for k in fields[:3]):
+                unsettled_workers.append({
+                    "id": t["id"], "current": attempt is t,
+                    "prior_attempt": None if attempt is t else number,
+                    **{k: attempt.get(k, "") for k in fields},
+                })
         if t.get("status") in ("running", "in_review"):
             updated = parse_ts(t.get("updated_at"))
             age = round((now - updated).total_seconds() / 60, 1) if updated else None
@@ -1234,6 +1336,7 @@ def cmd_patrol(args: argparse.Namespace) -> None:
         json.dumps(
             {
                 "active_workers": active_workers,
+                "unsettled_workers": unsettled_workers,
                 "overdue_tasks": overdue_tasks,
                 "waiting_on_you": waiting,
                 "blocked": blocked,
@@ -1273,7 +1376,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("takeover", help="Register current thread as active Manager")
     sp.add_argument("--thread-id", required=True, help="Current T3 thread ID")
-    sp.add_argument("--link", default="", help="Verbatim T3 thread markdown link")
+    sp.add_argument("--link", default=None, help="Verbatim T3 thread markdown link")
     sp.add_argument("--title", default="", help="Manager thread title")
     sp.add_argument(
         "--session-id",
@@ -1298,6 +1401,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("id", help="Task ID")
     sp.add_argument("--status", choices=VALID_STATUSES)
     sp.add_argument("--worker-thread", dest="worker_thread", default=None)
+    sp.add_argument("--prior-attempt", type=int, help="Prior worker number from patrol for status or settlement")
+    sp.add_argument("--delegate-task-id")
+    sp.add_argument("--worker-kind")
+    sp.add_argument("--worker-status")
+    settlement = sp.add_mutually_exclusive_group()
+    settlement.add_argument("--settled-at")
+    settlement.add_argument("--settled", action="store_true")
     sp.add_argument("--worker-link", dest="worker_link", default=None)
     sp.add_argument("--blocker", default=None)
     sp.add_argument("--evidence", default=None)
@@ -1362,7 +1472,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_check_sync)
 
     sp = sub.add_parser(
-        "install-hooks", help="Install or remove the pm_hook.py Stop hook"
+        "install-hooks", aliases=["uninstall-hooks"], help="Install or remove the pm_hook.py Stop hook"
     )
     group = sp.add_mutually_exclusive_group()
     group.add_argument(
@@ -1390,6 +1500,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Keep N newest decisions per task ID (default: 1)",
     )
     sp.set_defaults(func=cmd_compact_memory)
+
+    sp = sub.add_parser("archive-tasks", help="Archive done tasks by last update")
+    sp.add_argument("--before", required=True, help="ISO date or age in days")
+    sp.add_argument("--dry-run", action="store_true")
+    sp.set_defaults(func=cmd_archive_tasks)
 
     sp = sub.add_parser("schedule", help="Manage active scheduled patrol metadata")
     sp.add_argument("action", choices=("add", "list", "remove"))
@@ -1421,7 +1536,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command in MUTATING_COMMANDS:
+    if (args.command in MUTATING_COMMANDS
+            and not getattr(args, "dry_run", False)
+            and getattr(args, "action", None) != "list"):
         root = Path(args.root).resolve()
         record_manager_session(root, resolve_session_id(args))
     args.func(args)

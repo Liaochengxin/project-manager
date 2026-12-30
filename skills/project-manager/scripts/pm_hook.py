@@ -26,7 +26,7 @@ MAX_TRANSCRIPT_BYTES = 512 * 1024
 
 MUTATING_COMMANDS = (
     "init", "takeover", "add", "update", "decide", "remember", "handoff",
-    "compact-memory", "schedule",
+    "compact-memory", "schedule", "archive-tasks",
 )
 PM_MUTATING_RE = re.compile(
     r"(?:pm\.py|\$PM_SCRIPT|\$\{PM_SCRIPT\}|\"\$PM_SCRIPT\")(?:\s+--\S+)*\s+("
@@ -40,9 +40,6 @@ ORCHESTRATION_RE = re.compile(
     r"delegate_task|invoke_subagent|t3_thread_launch|task_cancel|spawn_agent"
     r"|Delegated task "
 )
-WORKER_BRIEF_RE = re.compile(r"never edit `?\.pm", re.IGNORECASE)
-TAKEOVER_RE = re.compile(r"pm\.py takeover|takeover --thread-id")
-
 ANTIGRAVITY_KEYS = ("hookEventName", "continuationActive", "workspacePaths")
 CLAUDE_KEYS = ("hook_event_name", "stop_hook_active", "session_id")
 
@@ -150,21 +147,9 @@ def auto_heal(root: Path, state: dict) -> None:
         pass
 
 
-def is_active_manager(state: dict, session_id: str, blob: str) -> bool:
+def is_active_manager(state: dict, session_id: str) -> bool:
     mgr = state.get("manager") or {}
-    if session_id:
-        if session_id in (mgr.get("session_ids") or []):
-            return True
-        if session_id == mgr.get("thread_id"):
-            return True
-    has_mutating = PM_MUTATING_RE.search(blob) is not None
-    worker_brief = WORKER_BRIEF_RE.search(blob) is not None
-    has_takeover = TAKEOVER_RE.search(blob) is not None
-    # A delegated worker brief tells the worker to never edit .pm/ (and does
-    # not register a takeover), so its transcript is not a manager transcript.
-    if has_mutating and not (worker_brief and not has_takeover):
-        return True
-    return False
+    return bool(session_id and session_id in (mgr.get("thread_id"), mgr.get("active_session_id")))
 
 
 def entry_epoch(entry: dict | None) -> float | None:
@@ -269,13 +254,10 @@ def run() -> None:
         hook.allow()
 
     state = pm.load_state(root)
+    if not is_active_manager(state, session_id):
+        hook.allow()
     auto_heal(root, state)
-
     lines = read_transcript_lines(transcript_path)
-    blob = "\n".join(lines)
-    if not is_active_manager(state, session_id, blob):
-        hook.allow()  # ordinary/worker sessions are immune
-
     entries = parse_entries(lines)
     unsynced, _ = analyze_current_turn(root, lines, entries)
     structural = structural_warnings(root, state)

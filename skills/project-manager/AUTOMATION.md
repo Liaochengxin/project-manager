@@ -51,6 +51,7 @@ pm.py mount [--target <file>]... [--create] [--unmount]
 
 ```bash
 pm.py install-hooks [--user | --project] [--uninstall]
+pm.py uninstall-hooks [--user | --project]
 ```
 
 - `--project` (default): merges the `Stop` hook into `<root>/.claude/settings.local.json`
@@ -71,14 +72,8 @@ auto-detects Claude Code (`settings.json`) vs Antigravity (`hooks.json`), and
 1. **Loop guards**: Claude `stop_hook_active`, or Antigravity
    `continuationActive` / `terminationReason != "NO_TOOL_CALL"` → allow.
 2. **Locates** `<root>/.pm/tasks.json` by walking up from `cwd`; absent → allow.
-3. **Silent auto-heal**: re-renders stale/missing `BOARD.md`/`HANDOFF.md` (same
-   freshness rule as `check-sync`).
-4. **Worker immunity**: only the Active Manager can be reminded. A session
-   qualifies via its recorded manager `session_ids`/`thread_id`, or when its
-   transcript contains a `pm.py` mutating command (`init`, `takeover`, `add`,
-   `update`, `decide`, `remember`, `handoff`, `compact-memory`, `schedule`)
-   without being a delegated worker brief ("never edit `.pm/`" without
-   `takeover`). Everyone else is allowed silently.
+3. **Manager identity** must match the current `thread_id` or `active_session_id`. Workers, retired sessions and unknown callers exit without writes. Transcript text cannot establish identity.
+4. **Silent auto-heal** restores stale or missing board and handoff files only for the active manager.
 5. **Write-through check**: in the current turn (after the last *real* user
    prompt — tool results also appear as `type: "user"` but carry
    `tool_result` blocks and are skipped), if an orchestration event ran
@@ -90,10 +85,7 @@ auto-detects Claude Code (`settings.json`) vs Antigravity (`hooks.json`), and
    - Antigravity: `{"decision": "continue", "reason": "..."}` (exit 0); allow
      prints `{"decision": "allow"}`.
 
-Session tracking: `pm.py takeover --session-id <id>` records the harness
-session; additionally, any mutating `pm.py` command records
-`CLAUDE_SESSION_ID` / `ANTIGRAVITY_CONVERSATION_ID` (last 10 kept in
-`state["manager"]["session_ids"]`).
+Takeover assigns `active_session_id` from `--session-id`, `CLAUDE_SESSION_ID` or `ANTIGRAVITY_CONVERSATION_ID`. A new thread clears any omitted link and unprovided session identity. The last ten `session_ids` are history only. Re-register legacy managers with takeover to bind a harness ID.
 
 ---
 
@@ -125,7 +117,7 @@ pm.py compact-memory [--dry-run] [--keep-decisions-per-task 1]
   later `## ` sections).
 - Parses `- [<ts>] **<category>** (\`<tag>\`): <body>` bullets; unstructured
   lines are preserved in an other/notes bucket (nothing is dropped).
-- Deduplicates identical `(category, body-without-source-tag)` entries — the
+- Deduplicates identical `(category, body-without-source-tag)` entries (decisions also require the same task ID) — the
   latest timestamp wins, unique `_(source: ...)_` tags are merged.
 - Supersedes older `**decision** (`<task-id>`)` entries beyond
   `--keep-decisions-per-task` (default 1), keeping the newest.
@@ -153,13 +145,20 @@ When non-empty, schedules render as an `## Active Schedules` section in
 `HANDOFF.md`, a compact `- **Active Schedules**: ...` bullet in `BOARD.md`, and
 an `"active_schedules"` key in `takeover` and `status` JSON.
 
-**Handover protocol**: on takeover, read `active_schedules`; for each entry
-whose `thread_id` differs from yours, re-create the T3 `schedule_task` in this
-thread (same spec) and run `pm.py schedule remove <old-id>` +
-`pm.py schedule add <id> ... --thread-id <new-thread-id>`, or cancel the
-scheduled task with `delete_scheduled_task` if it is no longer wanted.
+Read `active_schedules` from takeover or status and `schedules` from patrol. For each old patrol, update it in place with `schedule_task({ scheduledTaskId: oldId, ... })`. If migration requires replacement, first disable it with `schedule_task({ scheduledTaskId: oldId, enabled: false })` and confirm it is disabled. Only then create one replacement. After remote confirmation, refresh local metadata with `pm.py schedule remove <old-id>` and `pm.py schedule add <confirmed-id> "<title>" --spec "<spec>" --thread-id <new-thread-id>`. If migration fails, retain the old record and report the failure.
 
 ---
+
+## Worker Lifecycle
+
+- At takeover and every patrol, reconcile `active_workers`, `unsettled_workers` (including prior attempts), and orphaned runs from the previous manager’s activity. Read each thread with `t3_thread_read` first. Recover missing IDs from dispatch records. Never cancel or restart solely because of age.
+- Record the delegate’s task ID, thread ID and verbatim link together. Reassignment saves the previous worker in `worker_attempts`. Use `pm.py show <id>` for audit.
+- On completion, record evidence in review, independently check the artifacts and acceptance criteria, then run `pm.py update <id> --status done --worker-status completed --evidence "<verified result>"`.
+- Before replacing a running delegate, call `task_cancel({ taskId: delegate_task_id })` and confirm it stopped. Record cancellation and the reason before dispatching a replacement. On failure, record the evidence and reason with `--status blocked --worker-status failed --blocker "<reason>" --evidence "<details>"`.
+- After verification or confirmed failure/cancellation, settle the unused worker with `t3_thread_organize({ threadId: worker_thread_id, action: "settle" })`. Once confirmed, run `pm.py update <id> --settled` before reassigning. For historical attempts, use `pm.py update <id> --prior-attempt <prior_attempt from patrol> --settled`. Never stamp a different current worker.
+- The board lists the ten most recently updated done tasks. After reconciliation, preview `pm.py archive-tasks --before 30d --dry-run` before removing the dry-run flag. Archived IDs remain valid dependencies.
+
+Use `pm.py update <id> --worker-thread <tid> --worker-link "<link>" --delegate-task-id <taskId> --worker-kind delegate --worker-status running` at dispatch. Use `--settled-at <ISO timestamp>` for a known settlement time. Archive cutoffs accept ISO dates, integer days or days with a `d` suffix. Naive dates use UTC+08:00. Archives under `.pm/archive/tasks-<stamp>.json` contain full records. `archived_done_ids` reserves their IDs and keeps completed dependencies resolvable.
 
 ## `pm.py patrol` — Session Health Sweep
 
@@ -170,6 +169,7 @@ pm.py patrol [--stale-minutes 120] [--memory-max-lines 120] [--refresh]
 Returns JSON with:
 - `active_workers`: `running`/`in_review` tasks with `age_minutes` (since
   `updated_at`) and `is_stale`.
+- `unsettled_workers` includes current and prior assignments lacking settlement.
 - `overdue_tasks`: tasks past their `due` timestamp and not `done`.
 - `waiting_on_you`, `blocked`: id/title/blocker lists.
 - `sync_check`: `check-sync` result; `--refresh` auto-fixes stale board/handoff.

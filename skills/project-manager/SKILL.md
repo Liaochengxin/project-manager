@@ -37,21 +37,14 @@ For full flags and JSON outputs of the automation commands (`mount`, `install-ho
    - Call `t3_thread_organize({ action: "pin" })` to pin the current thread.
    - Call `t3_thread_update({ action: "rename", title: "PM · <project-name>" })` so the sidebar always has one clear Manager entry.
 
-3. **Register takeover & unpin previous Manager**:
-   - Run:
-     ```bash
-     python3 <pm.py> takeover --thread-id "<current-thread-id>" --title "PM · <project-name>"
-     ```
-   - If the JSON output returns a non-null `previous_thread_id`, call:
-     ```json
-     t3_thread_organize({ "threadId": "<previous_thread_id>", "action": "unpin" })
-     ```
-     (Only archive the old thread if the user asked to archive old managers.)
+3. **Register takeover and unpin the previous manager**
+   - Read `threadId` from the rename result. Call `t3_thread_read({ threadId })` and copy its verbatim `link`.
+   - Run `python3 <pm.py> takeover --thread-id "<threadId>" --link "<verbatim link>" --title "PM · <project-name>"`. Supply `--session-id` if the harness ID is available outside the environment.
+   - For a non-null `previous_thread_id`, call `t3_thread_organize({ threadId: previous_thread_id, action: "unpin" })`. Settle the previous manager only on user request.
 
-4. **Reconcile in-flight workers before dispatching anything new**:
-   - For every task in `running` or `in_review` that has a `worker_thread_id`, call `t3_thread_read` to inspect its real state.
-   - Never restart or duplicate a task based solely on elapsed time.
-   - Check `pm.py patrol` once per session start: it sweeps stale workers, overdue tasks, sync health, and memory health, and returns `recommended_actions`. It also lists `active_schedules` (patrols scheduled by a previous manager) — re-arm any orphaned T3 `schedule_task` entries for this thread.
+4. **Reconcile before dispatch**
+   - Run `pm.py patrol`, follow Worker Lifecycle below, and review `recommended_actions`.
+   - Read `active_schedules` from takeover or status and `schedules` from patrol. For each old patrol, update it in place with `schedule_task({ scheduledTaskId: oldId, ... })`. If migration requires replacement, first disable it with `schedule_task({ scheduledTaskId: oldId, enabled: false })` and confirm it is disabled. Only then create one replacement. After remote confirmation, refresh local metadata with `pm.py schedule remove <old-id>` and `pm.py schedule add <confirmed-id> "<title>" --spec "<spec>" --thread-id <new-thread-id>`. If migration fails, retain the old record and report the failure.
 
 5. **Brief the user concisely**:
    - Report: (a) takeover & pin complete, (b) any `Waiting on you` decisions, (c) active/blocked work, and (d) proposed next action.
@@ -72,13 +65,13 @@ For full flags and JSON outputs of the automation commands (`mount`, `install-ho
 2. **Write-Through Discipline (Crash-Proof State)**:
    - **Never wait until context is full to write state.** Update `.pm/` immediately on every transition:
      - When creating tasks: `pm.py add <id> "<title>" --acceptance "<verify cmd / criteria>" [--after ...]`
-     - When dispatching a worker: `pm.py update <id> --status running --worker-thread "<tid>" --worker-link "<verbatim link>"`
+     - When dispatching a worker: `pm.py update <id> --status running --worker-thread "<tid>" --worker-link "<verbatim link>" --delegate-task-id "<taskId>" --worker-kind delegate --worker-status running`
      - When a worker finishes: `pm.py update <id> --status in_review --evidence "<paths / test output>"`
      - After independent verification passes: `pm.py update <id> --status done --evidence "<verified result>"`
      - When blocked or needing a user decision: `pm.py update <id> --status waiting_on_you --blocker "<concise question + options>"`
      - After user decides: `pm.py decide <id> "<decision>"`
      - After major progress: `pm.py handoff --summary "<1-3 lines>" --next "<next steps>"`
-   - Every `pm.py` mutation automatically refreshes `.pm/BOARD.md` and `.pm/HANDOFF.md`.
+   - Task changes automatically refresh `.pm/BOARD.md` and `.pm/HANDOFF.md`.
 
 3. **Compounding Memory & Verification**:
    - Whenever a worker hits a non-obvious pitfall, environment quirk, or user correction, immediately record it:
@@ -96,9 +89,18 @@ For full flags and JSON outputs of the automation commands (`mount`, `install-ho
 
 ---
 
+## Worker Lifecycle
+
+- At takeover and every patrol, reconcile `active_workers`, `unsettled_workers` (including prior attempts), and orphaned runs from the previous manager’s activity. Read each thread with `t3_thread_read` first. Recover missing IDs from dispatch records. Never cancel or restart solely because of age.
+- Record the delegate’s task ID, thread ID and verbatim link together. Reassignment saves the previous worker in `worker_attempts`. Use `pm.py show <id>` for audit.
+- On completion, record evidence in review, independently check the artifacts and acceptance criteria, then run `pm.py update <id> --status done --worker-status completed --evidence "<verified result>"`.
+- Before replacing a running delegate, call `task_cancel({ taskId: delegate_task_id })` and confirm it stopped. Record cancellation and the reason before dispatching a replacement. On failure, record the evidence and reason with `--status blocked --worker-status failed --blocker "<reason>" --evidence "<details>"`.
+- After verification or confirmed failure/cancellation, settle the unused worker with `t3_thread_organize({ threadId: worker_thread_id, action: "settle" })`. Once confirmed, run `pm.py update <id> --settled` before reassigning. For historical attempts, use `pm.py update <id> --prior-attempt <prior_attempt from patrol> --settled`. Never stamp a different current worker.
+- The board lists the ten most recently updated done tasks. After reconciliation, preview `pm.py archive-tasks --before 30d --dry-run` before removing the dry-run flag. Archived IDs remain valid dependencies.
+
 ## Phase 3: Clean Rollover
 
 When the conversation gets long, hits context limits, or feels sluggish:
 1. Run `pm.py handoff --summary "..." --next "..."` so `.pm/HANDOFF.md` and `.pm/BOARD.md` are 100% current.
 2. Run `pm.py patrol` and clear its `recommended_actions` (stale workers, empty blockers, memory compaction).
-3. Tell the user: *"Context is getting heavy — open a fresh thread in this project and invoke `project-manager` to take over seamlessly; it will auto-pin itself and unpin this thread, and the Active Schedules section in HANDOFF.md lists any scheduled patrols to re-arm."*
+3. Tell the user: *"Context is getting heavy — open a fresh thread in this project and invoke `project-manager` to take over seamlessly; it will auto-pin itself and unpin this thread, and the Active Schedules section in HANDOFF.md lists any scheduled patrols to migrate."*

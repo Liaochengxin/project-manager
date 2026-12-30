@@ -892,5 +892,148 @@ class InstallHooksTests(ProjectTestCase):
         self.assertIn("Stop", agent["pm-state-sync"])
 
 
+class LifecycleRegressionTests(ProjectTestCase):
+    def cli(self, *args, env=None):
+        proc = run_pm(self.root, *args, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout
+
+    def test_worker_history_and_settlement(self):
+        self.cli("add", "a", "A")
+        self.cli("update", "a", "--worker-thread", "old", "--worker-kind", "delegate",
+                 "--delegate-task-id", "d1", "--worker-link", "link", "--worker-status", "failed")
+        self.cli("update", "a", "--settled")
+        self.cli("update", "a", "--worker-thread", "new", "--delegate-task-id", "d2")
+        task = self.state()["tasks"][0]
+        old, = task["worker_attempts"]
+        self.assertEqual(old["worker_thread_id"], "old")
+        self.assertEqual(old["worker_kind"], "delegate")
+        self.assertEqual(old["worker_status"], "failed")
+        self.assertEqual(old["worker_link"], "link")
+        self.assertEqual(old["delegate_task_id"], "d1")
+        self.assertTrue(old["settled_at"].endswith("+08:00"))
+        self.assertFalse(task.get("settled_at"))
+        self.assertFalse(task.get("worker_link"))
+        self.cli("update", "a", "--delegate-task-id", "d3")
+        self.cli("update", "a", "--settled-at", "2026-01-01T10:00:00+08:00")
+        pending, = json.loads(self.cli("patrol"))["unsettled_workers"]
+        self.assertEqual(pending["delegate_task_id"], "d2")
+        self.assertFalse(pending["current"])
+        self.assertEqual(pending["prior_attempt"], 2)
+        self.cli("update", "a", "--prior-attempt", "2", "--settled")
+        self.assertEqual(json.loads(self.cli("patrol"))["unsettled_workers"], [])
+        task = self.state()["tasks"][0]
+        self.assertEqual(len(task["worker_attempts"]), 2)
+        self.assertEqual(task["settled_at"], "2026-01-01T10:00:00+08:00")
+        self.assertEqual(task["delegate_task_id"], "d3")
+        self.assertNotEqual(run_pm(self.root, "update", "a", "--prior-attempt", "0", "--settled").returncode, 0)
+
+    def test_board_limit_and_archived_dependencies(self):
+        tasks = [{"id": str(i), "title": f"Item-{i:02}", "status": "done",
+                  "updated_at": f"2020-01-{i:02}"} for i in range(1, 13)]
+        self.write_state(lambda state: state.update(tasks=tasks))
+        self.cli("add", "next", "Next", "--after", "1")
+        board = (self.pm_dir() / "BOARD.md").read_text()
+        self.assertIn("2 older done tasks", board)
+        self.assertNotIn("Item-02", board)
+        self.assertLess(board.index("Item-12"), board.index("Item-03"))
+        before = self.state()
+        preview = json.loads(self.cli("archive-tasks", "--before", "30d", "--dry-run"))
+        self.assertEqual(len(preview["ids"]), 12)
+        self.assertEqual(self.state(), before)
+        self.assertFalse((self.pm_dir() / "archive").exists())
+        result = json.loads(self.cli("archive-tasks", "--before", "2020-01-03"))
+        self.assertEqual(json.loads(Path(result["archive"]).read_text()), tasks[:2])
+        self.assertEqual(self.state()["archived_done_ids"], ["1", "2"])
+        self.assertTrue(json.loads(self.cli("show", "1"))["archived"])
+        self.cli("update", "next", "--status", "running")
+        self.cli("add", "later", "Later", "--after", "2")
+        for args in (("add", "1", "Again"), ("update", "2", "--status", "todo"),
+                     ("decide", "1", "reopen")):
+            self.assertNotEqual(run_pm(self.root, *args).returncode, 0)
+
+    def test_takeover_and_worker_immunity(self):
+        self.cli("takeover", "--thread-id", "old", "--link", "first", "--session-id", "retired")
+        self.cli("takeover", "--thread-id", "old")
+        self.assertEqual(self.state()["manager"]["link"], "first")
+        self.cli("takeover", "--thread-id", "new", env={"CLAUDE_SESSION_ID": "active"})
+        mgr = self.state()["manager"]
+        self.assertEqual(mgr["link"], "")
+        self.assertEqual(mgr["active_session_id"], "active")
+        tr = make_transcript(self.root, [assistant_text("Discuss pm.py takeover and pm.py update"),
+                                         assistant_text("delegate_task")])
+        paths = [self.pm_dir() / name for name in ("BOARD.md", "HANDOFF.md")]
+        for path in paths:
+            path.unlink()
+        for session in ("worker", "old", "retired", ""):
+            proc = run_hook({"cwd": str(self.root), "session_id": session, "transcript_path": tr})
+            self.assertEqual(proc.stdout, "")
+            self.assertFalse(any(path.exists() for path in paths))
+        proc = run_hook({"cwd": str(self.root), "session_id": "active", "transcript_path": tr})
+        self.assertEqual(json_out(proc)["decision"], "block")
+        self.assertTrue(all(path.exists() for path in paths))
+        self.cli("takeover", "--thread-id", "third")
+        self.assertFalse(self.state()["manager"]["active_session_id"])
+
+    def test_read_only_commands_with_session(self):
+        def snapshot():
+            return {p.name: (p.read_bytes(), p.stat().st_mtime_ns)
+                    for p in self.pm_dir().iterdir() if p.is_file()}
+        before = snapshot()
+        for args in (("schedule", "list"), ("compact-memory", "--dry-run"),
+                     ("archive-tasks", "--before", "30", "--dry-run")):
+            self.cli(*args, env={"CLAUDE_SESSION_ID": "reader"})
+            self.assertEqual(snapshot(), before)
+
+    def test_identical_decisions_keep_both_tasks(self):
+        for task in ("one", "two"):
+            self.cli("add", task, task)
+            self.cli("decide", task, "Ship")
+        self.cli("compact-memory")
+        memory = (self.pm_dir() / "MEMORY.md").read_text()
+        for task in ("one", "two"):
+            self.assertIn(f"**decision** (`{task}`): Ship", memory)
+
+    def test_sibling_handlers_survive(self):
+        self.cli("install-hooks")
+        claude = self.root / ".claude/settings.local.json"
+        agent = self.root / ".agents/hooks.json"
+        sibling = {"type": "command", "command": "python3 other_pm_hook.py"}
+        data = json.loads(claude.read_text())
+        entry = data["hooks"]["Stop"][0]
+        entry["matcher"] = "keep"
+        entry["hooks"].append(sibling)
+        claude.write_text(json.dumps(data))
+        data = json.loads(agent.read_text())
+        data["pm-state-sync"]["Stop"].append(sibling)
+        agent.write_text(json.dumps(data))
+        for action in ("install-hooks", "uninstall-hooks"):
+            self.cli(action)
+            stop = json.loads(claude.read_text())["hooks"]["Stop"]
+            self.assertEqual(stop[0], {"matcher": "keep", "hooks": [sibling]})
+            handlers = json.loads(agent.read_text())["pm-state-sync"]["Stop"]
+            self.assertIn(sibling, handlers)
+            self.assertEqual(len(handlers), len(stop))
+            self.assertEqual(len(stop), 2 if action == "install-hooks" else 1)
+
+    def test_naive_patrol_dates(self):
+        self.cli("add", "a", "A", "--due", "2000-01-01")
+        self.write_state(lambda s: s["tasks"][0].update(status="running", updated_at="2000-01-01T12:00"))
+        patrol = json.loads(self.cli("patrol"))
+        self.assertTrue(patrol["active_workers"][0]["is_stale"])
+        self.assertEqual(patrol["overdue_tasks"][0]["id"], "a")
+
+    def test_atomic_replacement(self):
+        paths = [self.pm_dir() / name for name in ("tasks.json", "BOARD.md", "HANDOFF.md", "MEMORY.md")]
+        self.cli("add", "a", "A")
+        handles = [path.open() for path in paths]
+        for handle in handles:
+            self.addCleanup(handle.close)
+        self.cli("decide", "a", "Ship")
+        for handle, path in zip(handles, paths):
+            self.assertNotEqual(os.fstat(handle.fileno()).st_ino, path.stat().st_ino)
+
+
+
 if __name__ == "__main__":
     unittest.main()
